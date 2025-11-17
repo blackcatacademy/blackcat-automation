@@ -1,0 +1,159 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/../src/autoload.php';
+
+use BlackCat\Automation\Config\AutomationConfig;
+use BlackCat\Automation\Playbook\PlaybookRepository;
+use BlackCat\Automation\Runner\AutomationRunner;
+use BlackCat\Automation\Runner\ExecutionContext;
+use BlackCat\Automation\Tasks\TaskRegistry;
+use BlackCat\Automation\Telemetry\MetricsCollector;
+
+/**
+ * Simple CLI harness for Stage 1 automation flows.
+ */
+
+[$options, $arguments] = parseOptions(array_slice($argv, 1));
+$command = $arguments[0] ?? 'list';
+$configPath = $options['config'] ?? getenv('AUTOMATION_CONFIG') ?? __DIR__ . '/../config/example.automation.php';
+
+$config = AutomationConfig::fromFile($configPath);
+$repository = new PlaybookRepository($config->playbooksPath());
+$tasks = new TaskRegistry();
+$runner = new AutomationRunner($tasks);
+$metrics = new MetricsCollector();
+$context = new ExecutionContext($config, $metrics, static fn (string $message) => fwrite(STDERR, $message . PHP_EOL), $config->defaultContext());
+
+try {
+    match ($command) {
+        'list' => runList($repository),
+        'inspect' => runInspect($repository, $arguments[1] ?? null),
+        'run' => runExecute($runner, $repository, $context, $arguments[1] ?? null, $options['var'] ?? []),
+        'metrics' => runMetrics($metrics),
+        default => usage("Unknown command {$command}"),
+    };
+} catch (Throwable $e) {
+    fwrite(STDERR, '[automation] ' . $e->getMessage() . PHP_EOL);
+    exit(1);
+}
+
+exit(0);
+
+function usage(string $message = ''): never
+{
+    if ($message !== '') {
+        fwrite(STDERR, $message . PHP_EOL);
+    }
+
+    fwrite(STDERR, <<<TXT
+Usage: automation [--config=path] <command> [options]
+Commands:
+  list                        List available playbooks
+  inspect <id>                Show playbook definition
+  run <id> [--var key=value]  Execute playbook with optional variables
+  metrics                     Print collected metrics (after run)
+
+TXT);
+    exit(1);
+}
+
+function runList(PlaybookRepository $repository): void
+{
+    $rows = [];
+    foreach ($repository->all() as $playbook) {
+        $rows[] = sprintf(
+            "- %s\t%s\t%s",
+            $playbook->id(),
+            $playbook->name(),
+            implode(',', $playbook->tags())
+        );
+    }
+
+    echo implode(PHP_EOL, $rows) . PHP_EOL;
+}
+
+function runInspect(PlaybookRepository $repository, ?string $id): void
+{
+    if ($id === null) {
+        usage('inspect requires playbook id');
+    }
+
+    $playbook = $repository->get($id);
+    echo json_encode([
+        'id' => $playbook->id(),
+        'name' => $playbook->name(),
+        'description' => $playbook->description(),
+        'tags' => $playbook->tags(),
+        'steps' => $playbook->steps(),
+    ], JSON_PRETTY_PRINT) . PHP_EOL;
+}
+
+function runExecute(
+    AutomationRunner $runner,
+    PlaybookRepository $repository,
+    ExecutionContext $context,
+    ?string $id,
+    array $vars
+): void {
+    if ($id === null) {
+        usage('run requires playbook id');
+    }
+
+    $playbook = $repository->get($id);
+    $results = $runner->run($playbook, $context, $vars);
+    echo json_encode($results, JSON_PRETTY_PRINT) . PHP_EOL;
+}
+
+function runMetrics(MetricsCollector $collector): void
+{
+    echo json_encode($collector->export(), JSON_PRETTY_PRINT) . PHP_EOL;
+}
+
+/**
+ * @param string[] $args
+ * @return array{array<string,mixed>,string[]}
+ */
+function parseOptions(array $args): array
+{
+    $options = [
+        'var' => [],
+    ];
+    $positionals = [];
+
+    while ($args !== []) {
+        $arg = array_shift($args);
+        if ($arg === '--') {
+            $positionals = array_merge($positionals, $args);
+            break;
+        }
+
+        if (str_starts_with($arg, '--')) {
+            [$name, $value] = array_pad(explode('=', substr($arg, 2), 2), 2, null);
+
+            if ($name === 'var') {
+                if ($value === null) {
+                    $value = array_shift($args) ?? null;
+                }
+                if ($value === null || strpos($value, '=') === false) {
+                    usage('Missing --var key=value payload');
+                }
+                [$varKey, $varValue] = explode('=', $value, 2);
+                $options['var'][$varKey] = $varValue;
+                continue;
+            }
+
+            if ($value === null) {
+                $value = array_shift($args) ?? '1';
+            }
+            $options[$name] = $value;
+            continue;
+        }
+
+        $positionals[] = $arg;
+    }
+
+    return [$options, $positionals];
+}
